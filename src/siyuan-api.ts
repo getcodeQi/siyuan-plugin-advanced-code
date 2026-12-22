@@ -10,6 +10,19 @@ export const ATTR_COLLAPSED = "custom-advanced-code-collapsed";
 export const ATTR_VERSION = "custom-advanced-code-version";
 export const STORAGE_INDEX = "advanced-code-block-index.json";
 
+export const ACODE_WATCHED_ATTRS = [
+  ATTR_MARKER,
+  ATTR_TITLE,
+  ATTR_TABS,
+  ATTR_ACTIVE_TAB,
+  ATTR_COLLAPSED,
+] as const;
+
+export type DecodeTabsResult = {
+  tabs: CodeTab[];
+  error?: string;
+};
+
 export function makeTab(code = "", lang = DEFAULT_LANG, index = 1): CodeTab {
   const normalizedLang = normalizeLanguageId(lang);
   return {
@@ -31,8 +44,8 @@ export function normalizeTabs(tabs: CodeTab[]): CodeTab[] {
       const lang = normalizeLanguageId(tab.lang || DEFAULT_LANG);
       return {
         id: String(tab.id || `tab-${index + 1}`),
-        label: String(tab.label || getLanguageLabel(lang)),
-        code: String(tab.code || ""),
+        label: String(tab.label || getLanguageLabel(lang)).replace(/[\r\n]+/g, " "),
+        code: String(tab.code || "").replace(/\r\n?/g, "\n"),
         lang,
       };
     });
@@ -43,27 +56,52 @@ export function normalizeTabs(tabs: CodeTab[]): CodeTab[] {
 export function encodeTabs(tabs: CodeTab[]) {
   const json = JSON.stringify(normalizeTabs(tabs));
   const bytes = new TextEncoder().encode(json);
-  let binary = "";
-  bytes.forEach((byte) => {
-    binary += String.fromCharCode(byte);
-  });
-  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+  const chunkSize = 0x2000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    parts.push(String.fromCharCode(...chunk));
+  }
+  return btoa(parts.join("")).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+
+export function decodeTabsStrict(raw: string | undefined): DecodeTabsResult {
+  const cleaned = typeof raw === "string" ? raw.trim() : "";
+  if (!cleaned) {
+    return { tabs: makeInitialTabs() };
+  }
+
+  try {
+    const normalizedBase64 = cleaned.replaceAll("-", "+").replaceAll("_", "/");
+    const padLen = (4 - (normalizedBase64.length % 4)) % 4;
+    const padded = normalizedBase64 + "=".repeat(padLen);
+    const binary = atob(padded);
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    const parsed = JSON.parse(new TextDecoder().decode(bytes));
+    if (Array.isArray(parsed)) {
+      return { tabs: normalizeTabs(parsed as CodeTab[]) };
+    }
+  } catch {
+    // Fallback to raw JSON below.
+  }
+
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (Array.isArray(parsed)) {
+      return { tabs: normalizeTabs(parsed as CodeTab[]) };
+    }
+  } catch {
+    // Decoding failed; report error so caller won't overwrite stored data.
+  }
+
+  return {
+    tabs: makeInitialTabs(),
+    error: "Failed to decode saved Advanced Code data.",
+  };
 }
 
 export function decodeTabs(raw: string | undefined): CodeTab[] {
-  if (!raw) return makeInitialTabs();
-  try {
-    const padded = raw.replaceAll("-", "+").replaceAll("_", "/").padEnd(Math.ceil(raw.length / 4) * 4, "=");
-    const binary = atob(padded);
-    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
-    return normalizeTabs(JSON.parse(new TextDecoder().decode(bytes)));
-  } catch {
-    try {
-      return normalizeTabs(JSON.parse(raw));
-    } catch {
-      return makeInitialTabs();
-    }
-  }
+  return decodeTabsStrict(raw).tabs;
 }
 
 export function getDefaultBlockTitle(tabs: CodeTab[]) {
@@ -71,8 +109,12 @@ export function getDefaultBlockTitle(tabs: CodeTab[]) {
   return firstTab.label || getLanguageLabel(firstTab.lang);
 }
 
+export function sanitizeSingleLine(value: string | undefined) {
+  return String(value || "").replace(/[\r\n]+/g, " ").trim();
+}
+
 export function decodeBlockTitle(attrs: BlockAttrs, tabs: CodeTab[]) {
-  return String(attrs[ATTR_TITLE] || "").trim() || getDefaultBlockTitle(tabs);
+  return sanitizeSingleLine(attrs[ATTR_TITLE]) || getDefaultBlockTitle(tabs);
 }
 
 export function attrsFromTabs(tabs: CodeTab[], activeTabId?: string, collapsed = false, title?: string): BlockAttrs {
@@ -83,7 +125,7 @@ export function attrsFromTabs(tabs: CodeTab[], activeTabId?: string, collapsed =
 
   return {
     [ATTR_MARKER]: "true",
-    [ATTR_TITLE]: String(title || "").trim() || getDefaultBlockTitle(normalizedTabs),
+    [ATTR_TITLE]: sanitizeSingleLine(title) || getDefaultBlockTitle(normalizedTabs),
     [ATTR_TABS]: encodeTabs(normalizedTabs),
     [ATTR_ACTIVE_TAB]: active,
     [ATTR_COLLAPSED]: collapsed ? "true" : "false",
@@ -91,13 +133,60 @@ export function attrsFromTabs(tabs: CodeTab[], activeTabId?: string, collapsed =
   };
 }
 
-function escapeIal(value: string) {
-  return value.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"");
+export function getAttrsSignature(attrs: BlockAttrs): string {
+  return JSON.stringify([
+    attrs[ATTR_TITLE] || "",
+    attrs[ATTR_TABS] || "",
+    attrs[ATTR_ACTIVE_TAB] || "",
+    attrs[ATTR_COLLAPSED] === "true" ? "true" : "false",
+  ]);
 }
 
-export function makeAdvancedCodeMarkdown(blockId: string, tabs: CodeTab[], activeTabId?: string) {
-  const attrs = attrsFromTabs(tabs, activeTabId, false, getDefaultBlockTitle(tabs));
-  const ial = Object.entries({ id: blockId, ...attrs })
+export function readAdvancedCodeAttrsFromElement(element: HTMLElement): BlockAttrs | null {
+  if (element.getAttribute(ATTR_MARKER) !== "true") return null;
+  const tabsAttr = element.getAttribute(ATTR_TABS);
+  if (tabsAttr === null) return null;
+  return {
+    [ATTR_MARKER]: "true",
+    [ATTR_TITLE]: element.getAttribute(ATTR_TITLE) || "",
+    [ATTR_TABS]: tabsAttr,
+    [ATTR_ACTIVE_TAB]: element.getAttribute(ATTR_ACTIVE_TAB) || "",
+    [ATTR_COLLAPSED]: element.getAttribute(ATTR_COLLAPSED) || "false",
+    [ATTR_VERSION]: element.getAttribute(ATTR_VERSION) || "1",
+  };
+}
+
+function escapeIal(value: string) {
+  return value
+    .replace(/\r\n?/g, " ")
+    .replace(/\n/g, " ")
+    .replaceAll("\\", "\\\\")
+    .replaceAll("\"", "\\\"");
+}
+
+function filterPreservableAttrs(attrs?: BlockAttrs): BlockAttrs {
+  if (!attrs) return {};
+  const preserved: BlockAttrs = {};
+  for (const [key, value] of Object.entries(attrs)) {
+    if (!value) continue;
+    if (key.startsWith("custom-advanced-code")) continue;
+    if (key === "bookmark" || key === "name" || key === "alias" || key === "memo" || key.startsWith("custom-")) {
+      preserved[key] = value;
+    }
+  }
+  return preserved;
+}
+
+export function makeAdvancedCodeMarkdown(
+  tabs: CodeTab[],
+  activeTabId?: string,
+  extraAttrs?: BlockAttrs,
+) {
+  const attrs = {
+    ...filterPreservableAttrs(extraAttrs),
+    ...attrsFromTabs(tabs, activeTabId, false, getDefaultBlockTitle(tabs)),
+  };
+  const ial = Object.entries(attrs)
     .map(([key, value]) => `${key}="${escapeIal(value)}"`)
     .join(" ");
 
@@ -106,17 +195,28 @@ export function makeAdvancedCodeMarkdown(blockId: string, tabs: CodeTab[], activ
 
 export function makeNativeCodeMarkdown(tab: CodeTab, blockId?: string) {
   const lang = normalizeLanguageId(tab.lang || DEFAULT_LANG);
-  const code = String(tab.code || "").replace(/\n?$/, "");
-  const ial = blockId ? `\n{: id="${blockId}"}` : "";
-  return `\`\`\`${lang}\n${code}\n\`\`\`${ial}`;
+  const code = String(tab.code || "").replace(/\r\n?/g, "\n").replace(/\n$/, "");
+  let maxBackticks = 0;
+  const matches = code.match(/`+/g);
+  if (matches) {
+    for (const run of matches) {
+      if (run.length > maxBackticks) maxBackticks = run.length;
+    }
+  }
+  const fence = "`".repeat(Math.max(3, maxBackticks + 1));
+  const ial = blockId ? `\n{: id="${escapeIal(blockId)}"}` : "";
+  if (!code) {
+    return `${fence}${lang}\n${fence}${ial}`;
+  }
+  return `${fence}${lang}\n${code}\n${fence}${ial}`;
 }
 
 export function post<T>(url: string, data: unknown): Promise<T> {
   return new Promise((resolve, reject) => {
     fetchPost(url, data, (rawResponse) => {
       const response = rawResponse as KernelResponse<T>;
-      if (response.code !== 0) {
-        reject(new Error(response.msg || `${url} failed with code ${response.code}`));
+      if (!response || response.code !== 0) {
+        reject(new Error(response?.msg || `${url} failed with code ${response?.code}`));
         return;
       }
       resolve(response.data);
@@ -159,16 +259,34 @@ export async function getBlockKramdown(id: string): Promise<string> {
 }
 
 export function parseNativeCodeKramdown(kramdown: string): NativeCodeBlock {
-  const trimmed = kramdown.trimEnd();
-  const match = trimmed.match(/^(```+|~~~+)([^\n]*)\n([\s\S]*?)\n\1(?:\n\{:[\s\S]*\})?$/);
-  if (!match) {
+  const normalized = String(kramdown || "").replace(/\r\n?/g, "\n").trimEnd();
+  const withoutIal = normalized.replace(/\n\{:[^\n]*\}\s*$/, "");
+  const openMatch = withoutIal.match(/^(```+|~~~+)([^\n]*)\n([\s\S]*)$/);
+  if (!openMatch) {
+    return { isCodeBlock: false, code: "", lang: "" };
+  }
+
+  const fence = openMatch[1];
+  const langRaw = openMatch[2].trim();
+  const rest = openMatch[3];
+
+  if (rest === fence) {
+    return {
+      isCodeBlock: true,
+      lang: normalizeLanguageId(langRaw || DEFAULT_LANG),
+      code: "",
+    };
+  }
+
+  const closingSuffix = `\n${fence}`;
+  if (!rest.endsWith(closingSuffix)) {
     return { isCodeBlock: false, code: "", lang: "" };
   }
 
   return {
     isCodeBlock: true,
-    lang: normalizeLanguageId(match[2].trim() || DEFAULT_LANG),
-    code: match[3],
+    lang: normalizeLanguageId(langRaw || DEFAULT_LANG),
+    code: rest.slice(0, -closingSuffix.length),
   };
 }
 
@@ -176,7 +294,10 @@ export async function readNativeCodeBlock(id: string): Promise<NativeCodeBlock> 
   return parseNativeCodeKramdown(await getBlockKramdown(id));
 }
 
-export async function saveKnownBlockId(plugin: { loadData(name: string): Promise<unknown>; saveData(name: string, data: unknown): Promise<void> }, blockId: string) {
+export async function saveKnownBlockId(
+  plugin: { loadData(name: string): Promise<unknown>; saveData(name: string, data: unknown): Promise<void> },
+  blockId: string,
+) {
   if (!blockId) return;
   let ids: string[] = [];
   try {

@@ -19,7 +19,7 @@ import {
   HighlightStyle,
   syntaxHighlighting,
 } from "@codemirror/language";
-import type { Extension } from "@codemirror/state";
+import { Compartment, type Extension } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 
@@ -193,6 +193,8 @@ const advancedCodeHighlightStyle = HighlightStyle.define([
   { tag: tags.invalid, color: "var(--acode-cm-invalid)", textDecoration: "underline wavy var(--acode-cm-invalid)" },
 ]);
 
+export const languageCompartment = new Compartment();
+
 export function getCodeMirrorBaseExtensions(onChange: (code: string) => void, lang: string): Extension[] {
   return [
     lineNumbers(),
@@ -200,7 +202,7 @@ export function getCodeMirrorBaseExtensions(onChange: (code: string) => void, la
     foldGutter(),
     codeFolding(),
     syntaxHighlighting(advancedCodeHighlightStyle),
-    getLanguageExtension(lang),
+    languageCompartment.of(getLanguageExtension(lang)),
     EditorView.lineWrapping,
     EditorView.updateListener.of((update) => {
       if (update.docChanged) onChange(update.state.doc.toString());

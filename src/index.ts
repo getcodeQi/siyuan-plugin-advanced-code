@@ -7,8 +7,9 @@ import {
   type Protyle,
 } from "siyuan";
 import { AdvancedCodeEditor } from "./editor";
-import { DEFAULT_LANG, getLanguageLabel, normalizeLanguageId } from "./languages";
+import { DEFAULT_LANG } from "./languages";
 import {
+  ACODE_WATCHED_ATTRS,
   ATTR_MARKER,
   ATTR_TABS,
   decodeTabs,
@@ -18,6 +19,7 @@ import {
   makeInitialTabs,
   makeNativeCodeMarkdown,
   querySql,
+  readAdvancedCodeAttrsFromElement,
   readNativeCodeBlock,
   saveKnownBlockId,
   updateBlockMarkdown,
@@ -49,6 +51,11 @@ type BlockIconEvent = CustomEvent<{
   blockElements: HTMLElement[];
 }>;
 
+type WsMainEvent = CustomEvent<{
+  cmd?: string;
+  data?: unknown;
+}>;
+
 type SqlBlockRow = {
   id: string;
 };
@@ -64,12 +71,13 @@ const ICON = `<symbol id="iconAdvancedCode" viewBox="0 0 32 32">
 </symbol>`;
 
 export default class AdvancedCodePlugin extends Plugin {
-  private readonly mountedEditors = new Map<string, AdvancedCodeEditor>();
-  private readonly originalBlockHTML = new Map<string, string>();
+  private readonly mountedByElement = new WeakMap<HTMLElement, AdvancedCodeEditor>();
+  private readonly mountedElements = new Set<HTMLElement>();
+  private readonly mountingElements = new WeakSet<HTMLElement>();
+  private readonly hydratedRootIds = new Map<string, number>();
+
   private observer?: MutationObserver;
   private scanFrame = 0;
-  private lastAttrHydrateRootId = "";
-  private lastAttrHydrateAt = 0;
   private lastProtyle?: ProtyleLike;
   private lastBlockElements: HTMLElement[] = [];
   private isMobile = false;
@@ -81,17 +89,27 @@ export default class AdvancedCodePlugin extends Plugin {
     this.registerSlashCommands();
     this.eventBus.on("click-blockicon", this.onBlockIcon);
     this.eventBus.on("click-editorcontent", this.onEditorContent);
+    this.eventBus.on("loaded-protyle-static", this.onProtyleLoaded);
+    this.eventBus.on("loaded-protyle-dynamic", this.onProtyleLoaded);
+    this.eventBus.on("switch-protyle", this.onProtyleLoaded);
+    this.eventBus.on("ws-main", this.onWsMain);
     this.startDomObserver();
   }
 
   onunload() {
     this.eventBus.off("click-blockicon", this.onBlockIcon);
     this.eventBus.off("click-editorcontent", this.onEditorContent);
+    this.eventBus.off("loaded-protyle-static", this.onProtyleLoaded);
+    this.eventBus.off("loaded-protyle-dynamic", this.onProtyleLoaded);
+    this.eventBus.off("switch-protyle", this.onProtyleLoaded);
+    this.eventBus.off("ws-main", this.onWsMain);
     this.observer?.disconnect();
     if (this.scanFrame) window.cancelAnimationFrame(this.scanFrame);
-    this.mountedEditors.forEach((editor) => editor.destroy());
-    this.mountedEditors.clear();
-    this.originalBlockHTML.clear();
+    for (const element of Array.from(this.mountedElements)) {
+      this.unmountElement(element);
+    }
+    this.mountedElements.clear();
+    this.hydratedRootIds.clear();
     this.lastBlockElements = [];
   }
 
@@ -109,18 +127,107 @@ export default class AdvancedCodePlugin extends Plugin {
     this.scheduleAdvancedCodeScan();
   }
 
+  private readonly onProtyleLoaded = (event: CustomEvent<{ protyle?: ProtyleLike }>) => {
+    if (event.detail?.protyle) {
+      this.lastProtyle = event.detail.protyle;
+    }
+    this.scheduleAdvancedCodeScan();
+    void this.hydrateProtyleDocument(event.detail?.protyle);
+  };
+
+  private readonly onWsMain = (event: Event) => {
+    const detail = (event as WsMainEvent).detail;
+    if (!detail?.cmd) return;
+    if (detail.cmd === "synced" || detail.cmd === "reload") {
+      void this.refreshAllMountedEditors();
+    }
+  };
+
   private startDomObserver() {
     this.observer = new MutationObserver((mutations) => {
-      if (mutations.every((mutation) => this.isEditorInternalMutation(mutation))) return;
-      this.scheduleAdvancedCodeScan();
+      let needsScan = false;
+
+      for (const mutation of mutations) {
+        if (this.isInternalMutation(mutation)) continue;
+
+        if (mutation.type === "attributes" && mutation.target instanceof HTMLElement) {
+          const target = mutation.target;
+          const existing = this.mountedByElement.get(target);
+          if (existing) {
+            if (target.getAttribute(ATTR_MARKER) !== "true") {
+              this.unmountElement(target);
+            } else {
+              const domAttrs = readAdvancedCodeAttrsFromElement(target);
+              if (domAttrs) {
+                existing.applyExternalAttrs(domAttrs);
+              }
+            }
+            continue;
+          }
+          if (target.dataset.nodeId && target.getAttribute(ATTR_MARKER) === "true") {
+            needsScan = true;
+          }
+          continue;
+        }
+
+        if (mutation.type === "childList") {
+          for (const node of mutation.addedNodes) {
+            if (!(node instanceof HTMLElement)) continue;
+            if (node.classList.contains("acode-render-host")) continue;
+            if (
+              node.getAttribute(ATTR_MARKER) === "true"
+              || node.querySelector?.(`[data-node-id][${ATTR_MARKER}="true"]`)
+            ) {
+              needsScan = true;
+              break;
+            }
+          }
+          if (!needsScan) {
+            for (const node of mutation.removedNodes) {
+              if (!(node instanceof HTMLElement)) continue;
+              if (node.classList.contains("acode-render-host")) {
+                needsScan = true;
+                break;
+              }
+              if (this.mountedElements.size > 0 && (this.mountedByElement.has(node) || node.querySelector?.(".acode-render-host"))) {
+                needsScan = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      if (needsScan) {
+        this.scheduleAdvancedCodeScan();
+      }
     });
+
     this.observer.observe(document.body, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: [ATTR_MARKER],
+      attributeFilter: [...ACODE_WATCHED_ATTRS],
     });
-    window.setTimeout(() => this.scheduleAdvancedCodeScan(), 300);
+
+    window.setTimeout(() => this.scheduleAdvancedCodeScan(), 250);
+  }
+
+  private isInternalMutation(mutation: MutationRecord) {
+    const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
+    if (!target) return true;
+    if (target.closest(".acode-render-host")) return true;
+
+    if (mutation.type === "childList") {
+      const added = Array.from(mutation.addedNodes);
+      const removed = Array.from(mutation.removedNodes);
+      const allInternal = [...added, ...removed].every(
+        (node) => node instanceof HTMLElement && node.classList.contains("acode-render-host"),
+      );
+      if (allInternal && (added.length > 0 || removed.length > 0)) return true;
+    }
+
+    return false;
   }
 
   private scheduleAdvancedCodeScan() {
@@ -137,75 +244,149 @@ export default class AdvancedCodePlugin extends Plugin {
     markedElements.forEach((element) => {
       void this.mountAdvancedCodeElement(element);
     });
-    if (markedElements.length === 0) void this.mountCurrentDocumentAdvancedCodeBlocks();
   }
 
   private cleanupUnmountedEditors() {
-    for (const [blockId, editor] of this.mountedEditors) {
-      const element = this.getBlockElement(blockId);
-      if (element?.isConnected) continue;
-      editor.destroy(false);
-      this.mountedEditors.delete(blockId);
-      this.originalBlockHTML.delete(blockId);
+    for (const element of Array.from(this.mountedElements)) {
+      const host = element.querySelector<HTMLElement>(":scope > .acode-render-host");
+      if (!element.isConnected || element.getAttribute(ATTR_MARKER) !== "true" || !host) {
+        this.unmountElement(element);
+      }
     }
   }
 
-  private async mountCurrentDocumentAdvancedCodeBlocks() {
-    const rootId = await this.getActiveDocumentId();
-    const root = this.getEditorRoot(this.getActiveProtyle());
+  private unmountElement(element: HTMLElement) {
+    const editor = this.mountedByElement.get(element);
+    if (editor) {
+      editor.destroy();
+      this.mountedByElement.delete(element);
+    }
+    this.mountedElements.delete(element);
+  }
+
+  private async refreshAllMountedEditors() {
+    const byBlockId = new Map<string, AdvancedCodeEditor[]>();
+    for (const element of this.mountedElements) {
+      if (!element.isConnected) continue;
+      const editor = this.mountedByElement.get(element);
+      if (!editor) continue;
+      const list = byBlockId.get(editor.blockId) || [];
+      list.push(editor);
+      byBlockId.set(editor.blockId, list);
+    }
+
+    for (const [blockId, editors] of byBlockId) {
+      try {
+        const attrs = await getBlockAttrs(blockId);
+        if (attrs[ATTR_MARKER] !== "true") continue;
+        for (const editor of editors) {
+          editor.applyExternalAttrs(attrs);
+        }
+      } catch {
+        // Ignore transient fetch errors during reload/sync.
+      }
+    }
+  }
+
+  private async hydrateProtyleDocument(protyle?: ProtyleLike) {
+    const targetProtyle = protyle || this.getActiveProtyle();
+    const root = this.getEditorRoot(targetProtyle);
+    const rootId = targetProtyle?.protyle?.block?.rootID || (await this.getActiveDocumentId());
     if (!rootId || !root) return;
 
     const now = performance.now();
-    if (this.lastAttrHydrateRootId === rootId && now - this.lastAttrHydrateAt < 1000) return;
-    this.lastAttrHydrateRootId = rootId;
-    this.lastAttrHydrateAt = now;
+    const last = this.hydratedRootIds.get(rootId) || 0;
+    if (now - last < 3000) return;
+    this.hydratedRootIds.set(rootId, now);
 
-    const ids = new Set((await this.getDocumentAdvancedCodeBlocks(rootId)).map((row) => row.id));
-    if (ids.size === 0) return;
-    root.querySelectorAll<HTMLElement>("[data-node-id]").forEach((element) => {
-      const blockId = element.dataset.nodeId || "";
-      if (ids.has(blockId)) void this.mountAdvancedCodeElement(element);
-    });
+    try {
+      const rows = await this.getDocumentAdvancedCodeBlocks(rootId);
+      if (rows.length === 0) return;
+      const ids = new Set(rows.map((row) => row.id));
+      root.querySelectorAll<HTMLElement>("[data-node-id]").forEach((element) => {
+        const blockId = element.dataset.nodeId || "";
+        if (ids.has(blockId)) {
+          void this.mountAdvancedCodeElement(element);
+        }
+      });
+    } catch {
+      // Ignore SQL errors while document is loading.
+    }
   }
 
-  private isEditorInternalMutation(mutation: MutationRecord) {
-    const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
-    return Boolean(target?.closest(".acode-render-host"));
-  }
+  private readonly handleEditorPersistSuccess = (
+    blockId: string,
+    attrs: BlockAttrs,
+    source: AdvancedCodeEditor,
+  ) => {
+    for (const element of this.mountedElements) {
+      if (!element.isConnected) continue;
+      const editor = this.mountedByElement.get(element);
+      if (editor && editor !== source && editor.blockId === blockId) {
+        editor.applyExternalAttrs(attrs);
+      }
+    }
+  };
 
   private async mountAdvancedCodeElement(element: HTMLElement) {
     const blockId = element.dataset.nodeId || "";
-    if (!blockId || (element.dataset.advancedCodeMounted === "true" && this.mountedEditors.has(blockId))) return;
-    element.dataset.advancedCodeMounted = "true";
+    if (!blockId) return;
+    if (this.mountedByElement.has(element) || this.mountingElements.has(element)) return;
 
-    const mount = document.createElement("div");
-    mount.className = "acode-render-host";
-    if (!this.originalBlockHTML.has(blockId)) {
-      const original = element.cloneNode(true) as HTMLElement;
-      delete original.dataset.advancedCodeMounted;
-      original.removeAttribute("contenteditable");
-      this.originalBlockHTML.set(blockId, original.outerHTML);
-    }
-    // Keep Protyle from treating CodeMirror input as edits to the paragraph.
-    element.setAttribute("contenteditable", "false");
-    element.replaceChildren(mount);
-
+    this.mountingElements.add(element);
     try {
-      const attrs = await getBlockAttrs(blockId);
-      if (!element.isConnected || attrs[ATTR_MARKER] !== "true" || element.dataset.advancedCodeMounted !== "true") {
-        return;
-      }
-      this.mountedEditors.get(blockId)?.destroy();
+      const domAttrs = readAdvancedCodeAttrsFromElement(element);
+      const attrs = domAttrs || (await getBlockAttrs(blockId));
+      if (!element.isConnected || attrs[ATTR_MARKER] !== "true") return;
+      if (this.mountedByElement.has(element)) return;
+
+      // Remove any stale host left over from an interrupted lifecycle.
+      element.querySelectorAll(":scope > .acode-render-host").forEach((stale) => stale.remove());
+
+      const mount = document.createElement("div");
+      mount.className = "acode-render-host";
+      mount.setAttribute("contenteditable", "false");
+
+      element.classList.add("acode-block-mounted");
+      element.dataset.advancedCodeMounted = "true";
+      element.appendChild(mount);
+
       const editor = new AdvancedCodeEditor({
         blockId,
         attrs,
         host: mount,
         onNativeConversion: async (id, tabs) => this.convertAdvancedCodeBlockToNative(id, tabs),
+        onPersistSuccess: this.handleEditorPersistSuccess,
       });
-      this.mountedEditors.set(blockId, editor);
+
+      this.mountedByElement.set(element, editor);
+      this.mountedElements.add(element);
     } catch (err) {
       console.error("Render Advanced Code failed:", err);
-      mount.textContent = `Advanced Code render failed: ${String((err as Error).message || err)}`;
+    } finally {
+      this.mountingElements.delete(element);
+    }
+  }
+
+  private async flushEditorsForBlock(blockId: string) {
+    const tasks: Promise<void>[] = [];
+    for (const element of this.mountedElements) {
+      const editor = this.mountedByElement.get(element);
+      if (editor && editor.blockId === blockId) {
+        tasks.push(editor.flushPersist());
+      }
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }
+
+  private unmountEditorsForBlock(blockId: string) {
+    for (const element of Array.from(this.mountedElements)) {
+      const editor = this.mountedByElement.get(element);
+      if (editor && editor.blockId === blockId) {
+        this.unmountElement(element);
+      }
     }
   }
 
@@ -328,13 +509,6 @@ export default class AdvancedCodePlugin extends Plugin {
     return focused ? [focused] : [];
   }
 
-  private getVisibleBlockElements(predicate: (element: HTMLElement) => boolean) {
-    const protyle = this.getActiveProtyle();
-    const root = this.getEditorRoot(protyle);
-    if (!root) return [];
-    return Array.from(root.querySelectorAll<HTMLElement>("[data-node-id]")).filter(predicate);
-  }
-
   private getEditorRoot(protyle?: ProtyleLike) {
     return protyle?.protyle?.wysiwyg?.element
       || protyle?.wysiwyg?.element
@@ -446,49 +620,31 @@ export default class AdvancedCodePlugin extends Plugin {
   }
 
   private async convertBlockToAdvancedCode(blockId: string, code: string, lang: string) {
+    let existingAttrs: BlockAttrs | undefined;
+    try {
+      existingAttrs = await getBlockAttrs(blockId);
+    } catch {
+      existingAttrs = undefined;
+    }
     const tabs = makeInitialTabs(code, lang);
-    await this.updateBlockForConversion(blockId, makeAdvancedCodeMarkdown(blockId, tabs, tabs[0].id));
+    await updateBlockMarkdown(blockId, makeAdvancedCodeMarkdown(tabs, tabs[0].id, existingAttrs));
     await saveKnownBlockId(this, blockId);
   }
 
   private async convertAdvancedCodeBlockToNative(blockId: string, knownTabs?: CodeTab[]) {
+    await this.flushEditorsForBlock(blockId);
     const attrs = await getBlockAttrs(blockId);
     const tabs = knownTabs || decodeTabs(attrs[ATTR_TABS]);
     const normalizedTabs = tabs.length > 0 ? tabs : makeInitialTabs("", DEFAULT_LANG);
-    const originalHTML = this.originalBlockHTML.get(blockId);
-    // The kernel already knows the target block id; embedding it in the fenced
-    // markdown makes the generated inverse operation invalid in SiYuan 3.8.x.
-    await this.updateBlockForConversion(
-      blockId,
-      makeNativeCodeMarkdown(normalizedTabs[0]),
-      normalizedTabs.length === 1 ? originalHTML : undefined,
-      normalizedTabs.length === 1,
-    );
+
+    this.unmountEditorsForBlock(blockId);
+    await updateBlockMarkdown(blockId, makeNativeCodeMarkdown(normalizedTabs[0]));
 
     let previousId = blockId;
     for (const tab of normalizedTabs.slice(1)) {
       const result = await insertBlockMarkdown(makeNativeCodeMarkdown(tab), previousId);
       previousId = result[0]?.doOperations?.[0]?.id || previousId;
     }
-    this.mountedEditors.get(blockId)?.destroy(false);
-    this.mountedEditors.delete(blockId);
-    this.originalBlockHTML.delete(blockId);
-  }
-
-  private getBlockElement(blockId: string) {
-    return document.querySelector<HTMLElement>(`[data-node-id="${this.escapeSelectorValue(blockId)}"]`);
-  }
-
-  private escapeSelectorValue(value: string) {
-    return typeof CSS !== "undefined" && CSS.escape
-      ? CSS.escape(value)
-      : value.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"");
-  }
-
-  private getTransactionProtyle() {
-    const candidate = this.getActiveProtyle();
-    const instance = candidate?.getInstance?.() || candidate;
-    return typeof instance?.updateTransaction === "function" ? instance : undefined;
   }
 
   private async getActiveDocumentId() {
@@ -563,26 +719,6 @@ export default class AdvancedCodePlugin extends Plugin {
 
   private escapeSql(value: string) {
     return value.replaceAll("'", "''");
-  }
-
-  private async updateBlockForConversion(
-    blockId: string,
-    markdown: string,
-    originalHTMLOverride?: string,
-    registerUndo = true,
-  ) {
-    const originalHTML = originalHTMLOverride || (registerUndo ? this.getBlockElement(blockId)?.outerHTML : undefined);
-    const result = await updateBlockMarkdown(blockId, markdown);
-    if (!registerUndo || !originalHTML) return result;
-
-    const update = result
-      .flatMap((transaction) => transaction.doOperations || [])
-      .find((operation) => operation.action === "update" && operation.id === blockId && typeof operation.data === "string");
-    const protyle = this.getTransactionProtyle();
-    if (protyle && update?.data) {
-      protyle.updateTransaction(blockId, update.data, originalHTML);
-    }
-    return result;
   }
 
   private async convertAllAdvancedCodeBlocksToNative() {
