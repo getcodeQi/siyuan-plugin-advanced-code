@@ -4,7 +4,7 @@ Advanced Code brings a modern, multi-tab **CodeMirror 6** code block experience 
 
 ## Features
 
-- **CodeMirror 6 Editor**: Line numbers, code folding, undo/redo history, tab indentation, line wrapping, and syntax highlighting for common programming languages.
+- **CodeMirror 6 Editor**: Line numbers, code folding, undo/redo history, tab indentation, line wrapping, and syntax highlighting for common programming languages. Code stays left-aligned even when the surrounding text is justified.
 - **One-Click Copy Code**: Copy the active tab's code directly from the header bar (available even when the block is collapsed) with instant visual confirmation and clipboard fallback.
 - **Multi-Tab Management**: Add, delete, switch, rename, and drag-and-drop reorder tabs within a single code block.
 - **Independent Block & Tab Titles**: Set an overall title for the code block separately from each tab's label.

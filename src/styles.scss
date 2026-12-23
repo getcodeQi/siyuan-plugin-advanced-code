@@ -439,6 +439,13 @@ body[data-theme-mode="black"] .acode-shell,
   font-family: var(--b3-font-family-code), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
 }
 
+// Keep paragraph justification from stretching spaces on wrapped code lines.
+.acode-editor-host .cm-content,
+.acode-editor-host .cm-line {
+  text-align: left;
+  text-align-last: auto;
+}
+
 .acode-editor-host .cm-content {
   min-height: 0;
   padding: 10px 4px;
